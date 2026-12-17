@@ -1,0 +1,26 @@
+<!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>html,body{margin:0;height:100%;overflow:hidden;background:transparent;color-scheme:normal;touch-action:none}#host{width:100%;height:100%}#err{color:#fff;font:14px sans-serif;padding:1rem}</style></head>
+<body><div id="host"></div><div id="err"></div>
+<!-- Webamp (MIT, bkz. LICENSE.txt): Winamp 2'nin açık kaynak HTML5 uyarlaması -->
+<script src="webamp.js"></script>
+<script>
+// İlk açılışta ses çıktığı denenebilsin diye telifsiz, kodla üretilen kısa bir deneme parçası.
+function demo(){const r=22050,n=r*8,b=new DataView(new ArrayBuffer(44+n*2)),s=(o,t)=>[...t].forEach((c,i)=>b.setUint8(o+i,c.charCodeAt(0)));
+ s(0,"RIFF");b.setUint32(4,36+n*2,true);s(8,"WAVEfmt ");b.setUint32(16,16,true);b.setUint16(20,1,true);b.setUint16(22,1,true);b.setUint32(24,r,true);b.setUint32(28,r*2,true);b.setUint16(32,2,true);b.setUint16(34,16,true);s(36,"data");b.setUint32(40,n*2,true);
+ const N=[262,330,392,523,392,330,294,370,440,587,440,370,247,311,370,494],L=r/4;
+ for(let i=0;i<n;i++){const f=N[Math.floor(i/L)%N.length],t=i/r,e=1-(i%L)/L;b.setInt16(44+i*2,((Math.sin(2*Math.PI*f*t)>0?1:-1)*.12+Math.sin(Math.PI*f*t)*.2)*e*32767,true)}
+ return new Blob([b],{type:"audio/wav"})}
+const say=m=>parent.postMessage({winamp:m},"*");
+// Başlık çubuğundan sürükleyince Winamp'ın parçaları değil, tüm oynatıcı masaüstünde taşınır.
+let last=null;const bar=e=>e.target.classList&&e.target.classList.contains("draggable");
+addEventListener("pointerdown",e=>{say("focus");if(bar(e)){last=[e.screenX,e.screenY];e.target.setPointerCapture(e.pointerId)}},true);
+addEventListener("pointermove",e=>{if(!last)return;say({dx:e.screenX-last[0],dy:e.screenY-last[1]});last=[e.screenX,e.screenY]},true);
+for(const t of["pointerup","pointercancel"])addEventListener(t,()=>last=null,true);
+for(const t of["mousedown","touchstart"])addEventListener(t,e=>{if(bar(e))e.stopPropagation()},true);
+const extra=+location.hash.slice(1)||0;
+if(!Webamp.browserIsSupported())document.getElementById("err").textContent="Bu Android WebView sürümü Winamp'ı çalıştıramıyor. Play Store'dan 'Android System WebView'i güncelle.";
+else{const w=new Webamp({initialTracks:[{metaData:{artist:"NovaDesk",title:"Deneme parçası"},blob:demo(),duration:8}],
+  windowLayout:{main:{position:{top:0,left:0}},equalizer:{position:{top:116,left:0}},playlist:{position:{top:232,left:0},size:{extraHeight:extra,extraWidth:0}}}});
+ w.onClose(()=>say("close"));w.onMinimize(()=>say("min"));
+ w.renderWhenReady(document.getElementById("host"))}
+</script></body></html>

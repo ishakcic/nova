@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NovaDesk</string>
+    <string name="a11y_label">NovaDesk Sistem Denetimi</string>
+    <string name="a11y_desc">NovaDesk Ayarlar\'ındaki Wi-Fi, Bluetooth, mobil etkin nokta, uçak modu ve benzeri anahtarları Android ayar sayfasına yönlendirmeden doğrudan açıp kapatmak için, siz bir anahtara dokunduğunuzda Hızlı Ayarlar panelini sizin adınıza kullanır. Ekran içeriği kaydedilmez, saklanmaz ve hiçbir yere gönderilmez.</string>
+</resources>
