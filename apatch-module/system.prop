@@ -1,0 +1,3 @@
+# Android 16'da alttaki sistem gezinme cubugunu gizlemek icin alttaki satirin basindaki # isaretini kaldirip yeniden baslatin.
+# UYARI: Once NovaDesk yuzen gorev cubugunu ve geri tusunu etkinlestirin!
+# qemu.hw.mainkeys=1
