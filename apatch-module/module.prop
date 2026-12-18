@@ -1,0 +1,6 @@
+id=novadesk_win_sysui
+name=NovaDesk Windows SystemUI (Android 16)
+version=v1.1.0
+versionCode=14
+author=NovaDesk
+description=APatch/KernelSU/Magisk uyumlu sistemles modulu: istege bagli gezinme cubugu gizleme ve NovaDesk icin hizli ayarlar destegi.
