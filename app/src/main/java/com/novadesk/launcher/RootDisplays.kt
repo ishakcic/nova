@@ -1,0 +1,409 @@
+package com.novadesk.launcher
+
+import android.content.Context
+import android.graphics.SurfaceTexture
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.view.MotionEvent
+import android.view.Surface
+import android.view.TextureView
+import android.widget.FrameLayout
+import java.util.concurrent.Executors
+import kotlin.concurrent.thread
+
+/** su ile komut çalıştırır; (başarılı mı, çıktı) döner. Arka plan iş parçacığında çağrılmalı. */
+internal fun suRun(cmd: String): Pair<Boolean, String> = try {
+    val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+    val out = StringBuilder()
+    val reader = thread { runCatching { out.append(p.inputStream.bufferedReader().readText()) } }
+    reader.join(30_000) // root izin penceresine cevap vermek için süre tanınır
+    if (reader.isAlive) {
+        p.destroy()
+        false to ""
+    } else {
+        (p.waitFor() == 0) to out.toString()
+    }
+} catch (e: Exception) {
+    false to ""
+}
+
+/**
+ * Root ile uygulamaları NovaDesk penceresinin İÇİNDE çalıştırır.
+ * Her pencere için gizli bir sanal ekran açılır, uygulama o ekranda başlatılır, görüntüsü pencerenin
+ * üstüne oturan bir TextureView'a çizilir. Dokunmalar root yetkili küçük bir yardımcı süreçle (InputServer)
+ * sanal ekrana enjekte edilir.
+ */
+class RootDisplays(private val act: MainActivity, private val root: FrameLayout) {
+
+    private class Session(val pkg: String, val tv: TextureView) {
+        var kb: android.widget.TextView? = null
+        var vd: VirtualDisplay? = null
+        var w = 0
+        var h = 0
+    }
+
+    private val sessions = HashMap<String, Session>()
+    private var topPkg: String? = null
+    private var inputProc: Process? = null
+    private val sender = Executors.newSingleThreadExecutor()
+
+    private val dpi get() = act.resources.displayMetrics.densityDpi
+
+    private fun result(pkg: String, mode: String) =
+        act.runJs("window.__rwres&&window.__rwres(" + org.json.JSONObject.quote(pkg) + ",'" + mode + "')")
+
+    fun open(pkg: String, comp: String, x: Int, y: Int, w: Int, h: Int) {
+        sessions.remove(pkg)?.let { destroy(it) }
+        val s = Session(pkg, TextureView(act))
+        s.w = w.coerceAtLeast(64)
+        s.h = h.coerceAtLeast(64)
+        sessions[pkg] = s
+        s.tv.isOpaque = true
+        s.tv.setOnTouchListener { v, e ->
+            sendTouch(s, v, e)
+            true
+        }
+        s.tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(st: SurfaceTexture, sw: Int, sh: Int) {
+                if (s.vd != null) return
+                try {
+                    st.setDefaultBufferSize(s.w, s.h)
+                    val dm = act.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+                    val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+                    val vd = dm.createVirtualDisplay("nova-$pkg", s.w, s.h, dpi, Surface(st), flags)
+                    s.vd = vd
+                    val id = vd.display.displayId
+                    startInput()
+                    thread { launchOn(pkg, comp, id) }
+                } catch (e: Exception) {
+                    result(pkg, "fail")
+                }
+            }
+
+            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, sw: Int, sh: Int) {}
+            override fun onSurfaceTextureDestroyed(st: SurfaceTexture) = true
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+        }
+        root.addView(s.tv, FrameLayout.LayoutParams(s.w, s.h).also {
+            it.leftMargin = x
+            it.topMargin = y
+        })
+        addKeyboardButton(s, x, y)
+        topPkg = pkg
+    }
+
+    /**
+     * Uygulama zaten arka planda açıksa Android yeni sanal ekran yerine eski görevi (tam ekranda) öne getirir.
+     * Bunu önlemek için önce uygulama kapatılır; sonra sanal ekranda başlatılıp gerçekten orada mı diye bakılır.
+     */
+    private fun launchOn(pkg: String, comp: String, id: Int) {
+        val start = "am start --display $id -a android.intent.action.MAIN -f 0x10008000 -n '$comp'"
+        for (attempt in 0..1) {
+            if (pkg != act.packageName) suRun("am force-stop '$pkg'")
+            Thread.sleep(250)
+            val r = suRun(start)
+            if (!r.first) {
+                result(pkg, "noroot")
+                return
+            }
+            if (r.second.contains("Error")) {
+                result(pkg, "fail")
+                return
+            }
+            Thread.sleep(1200)
+            if (onDisplay(pkg, id) != false) {
+                result(pkg, "win")
+                return
+            }
+        }
+        // İki denemede de sanal ekrana geçmedi: uygulama tam ekrana kaçıyor. NovaDesk'i öne al.
+        suRun("am start -n '${act.packageName}/${act.javaClass.name}' -f 0x10000000")
+        result(pkg, "rfull")
+    }
+
+    /** Uygulama sanal ekranda mı? Bulunamazsa ya da çıktı anlaşılmazsa null (sorun yok say). */
+    private fun onDisplay(pkg: String, id: Int): Boolean? {
+        val out = suRun("dumpsys activity activities").second
+        var cur = -1
+        var seen = false
+        val re = Regex("Display #(\\d+)")
+        for (line in out.lineSequence()) {
+            val m = re.find(line)
+            if (m != null) cur = m.groupValues[1].toInt()
+            if (cur >= 0 && line.contains("$pkg/")) {
+                seen = true
+                if (cur == id) return true
+            }
+        }
+        return if (seen) false else null
+    }
+
+    // ------------------------------------------------------------ klavye
+
+    /** Pencerenin köşesindeki ⌨ düğmesi: Android klavyesini açar, yazılanları uygulamaya iletir. */
+    private fun addKeyboardButton(s: Session, x: Int, y: Int) {
+        val d = act.resources.displayMetrics.density
+        val sz = (40 * d).toInt()
+        val b = android.widget.TextView(act)
+        b.text = "⌨"
+        b.textSize = 18f
+        b.gravity = android.view.Gravity.CENTER
+        b.setTextColor(android.graphics.Color.WHITE)
+        b.background = android.graphics.drawable.GradientDrawable().also {
+            it.shape = android.graphics.drawable.GradientDrawable.OVAL
+            it.setColor(0xAA202030.toInt())
+        }
+        val kv = KeyView(act) { send(it) }
+        s.kb = b
+        b.setOnClickListener {
+            val id = s.vd?.display?.displayId ?: return@setOnClickListener
+            kv.display = id
+            kv.requestFocus()
+            (act.getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                .showSoftInput(kv, 0)
+        }
+        root.addView(kv, FrameLayout.LayoutParams(1, 1))
+        root.addView(b, FrameLayout.LayoutParams(sz, sz).also {
+            it.leftMargin = x + s.w - sz - (8 * d).toInt()
+            it.topMargin = y + s.h - sz - (8 * d).toInt()
+        })
+        b.tag = kv
+    }
+
+    private fun placeKeyboardButton(s: Session, x: Int, y: Int) {
+        val b = s.kb ?: return
+        val d = act.resources.displayMetrics.density
+        val sz = (40 * d).toInt()
+        b.layoutParams = FrameLayout.LayoutParams(sz, sz).also {
+            it.leftMargin = x + s.w - sz - (8 * d).toInt()
+            it.topMargin = y + s.h - sz - (8 * d).toInt()
+        }
+    }
+
+    fun move(pkg: String, x: Int, y: Int, w: Int, h: Int) {
+        val s = sessions[pkg] ?: return
+        val nw = w.coerceAtLeast(64)
+        val nh = h.coerceAtLeast(64)
+        s.tv.layoutParams = FrameLayout.LayoutParams(nw, nh).also {
+            it.leftMargin = x
+            it.topMargin = y
+        }
+        if (nw != s.w || nh != s.h) {
+            s.w = nw
+            s.h = nh
+            s.tv.surfaceTexture?.setDefaultBufferSize(nw, nh)
+            s.vd?.resize(nw, nh, dpi)
+        }
+        placeKeyboardButton(s, x, y)
+    }
+
+    fun show(pkg: String, visible: Boolean) {
+        val s = sessions[pkg] ?: return
+        s.tv.visibility = if (visible) android.view.View.VISIBLE else android.view.View.INVISIBLE
+        s.kb?.visibility = s.tv.visibility
+        if (visible) topPkg = pkg else if (topPkg == pkg) topPkg = null
+    }
+
+    fun close(pkg: String) {
+        val s = sessions.remove(pkg) ?: return
+        if (topPkg == pkg) topPkg = null
+        destroy(s)
+        thread { suRun("am force-stop '$pkg'") }
+    }
+
+    fun closeAll() {
+        sessions.values.toList().forEach { destroy(it) }
+        sessions.clear()
+        inputProc?.destroy()
+        inputProc = null
+    }
+
+    private fun destroy(s: Session) {
+        s.vd?.release()
+        s.vd = null
+        root.removeView(s.tv)
+        (s.kb?.tag as? android.view.View)?.let { root.removeView(it) }
+        s.kb?.let { root.removeView(it) }
+    }
+
+    /** Android Geri tuşunu öndeki uygulamaya iletir; iletildiyse true. */
+    fun back(): Boolean {
+        val s = sessions[topPkg ?: return false] ?: return false
+        if (s.tv.visibility != android.view.View.VISIBLE) return false
+        val id = s.vd?.display?.displayId ?: return false
+        send("K 0 4 $id") // KEYCODE_BACK (4): önce basma
+        send("K 1 4 $id") // sonra bırakma
+        return true
+    }
+
+    // ------------------------------------------------------------ dokunma
+
+    private fun sendTouch(s: Session, v: android.view.View, e: MotionEvent) {
+        val id = s.vd?.display?.displayId ?: return
+        val sx = s.w.toFloat() / v.width.coerceAtLeast(1)
+        val sy = s.h.toFloat() / v.height.coerceAtLeast(1)
+        val sb = StringBuilder("M ").append(e.action).append(' ').append(e.pointerCount)
+        for (i in 0 until e.pointerCount) {
+            sb.append(' ').append(e.getPointerId(i))
+                .append(' ').append(e.getX(i) * sx)
+                .append(' ').append(e.getY(i) * sy)
+        }
+        sb.append(' ').append(id)
+        send(sb.toString())
+    }
+
+    private fun startInput() {
+        if (inputProc?.isAlive == true) return
+        try {
+            val p = ProcessBuilder("su").redirectErrorStream(true).start()
+            inputProc = p
+            thread { runCatching { p.inputStream.readBytes() } } // çıktıyı boşalt
+            val apk = act.applicationInfo.sourceDir
+            p.outputStream.write(
+                "CLASSPATH='$apk' exec app_process /system/bin com.novadesk.launcher.InputServer\n".toByteArray()
+            )
+            p.outputStream.flush()
+        } catch (_: Exception) {
+            inputProc = null
+        }
+    }
+
+    private fun send(line: String) {
+        if (inputProc?.isAlive != true) startInput()
+        val p = inputProc ?: return
+        sender.execute {
+            try {
+                p.outputStream.write((line + "\n").toByteArray())
+                p.outputStream.flush()
+            } catch (_: Exception) {
+            }
+        }
+    }
+}
+
+/**
+ * Root yetkisiyle `app_process` ile çalışan yardımcı. Standart girdiden satır okur ve sanal ekrana
+ * dokunma / tuş olayı enjekte eder (scrcpy ile aynı yöntem). Satırlar:
+ *   M <action> <n> (<id> <x> <y>)*n <displayId>
+ *   K <0=bas|1=bırak> <keycode> <displayId>
+ *   T <displayId> <base64 metin>
+ */
+/** Görünmez giriş görünümü: Android klavyesinin yazdıklarını InputServer satırlarına çevirir. */
+internal class KeyView(ctx: Context, private val out: (String) -> Unit) : android.view.View(ctx) {
+    var display = 0
+
+    init {
+        isFocusable = true
+        isFocusableInTouchMode = true
+    }
+
+    override fun onCheckIsTextEditor() = true
+
+    private fun key(code: Int) {
+        out("K 0 $code $display")
+        out("K 1 $code $display")
+    }
+
+    override fun onCreateInputConnection(attrs: android.view.inputmethod.EditorInfo): android.view.inputmethod.InputConnection {
+        attrs.inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        attrs.imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_FULLSCREEN or
+            android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI
+        return object : android.view.inputmethod.BaseInputConnection(this, false) {
+            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                if (!text.isNullOrEmpty()) out("T $display " + android.util.Base64.encodeToString(text.toString().toByteArray(), android.util.Base64.NO_WRAP))
+                return true
+            }
+
+            override fun setComposingText(text: CharSequence?, newCursorPosition: Int) = commitText(text, newCursorPosition)
+
+            override fun deleteSurroundingText(before: Int, after: Int): Boolean {
+                repeat(before.coerceAtLeast(1)) { key(67) } // KEYCODE_DEL
+                return true
+            }
+
+            override fun performEditorAction(actionCode: Int): Boolean {
+                key(66) // KEYCODE_ENTER
+                return true
+            }
+
+            override fun sendKeyEvent(event: android.view.KeyEvent): Boolean {
+                if (event.action == android.view.KeyEvent.ACTION_DOWN) key(event.keyCode)
+                return true
+            }
+        }
+    }
+}
+
+object InputServer {
+    @JvmStatic
+    fun main(args: Array<String>) {
+        val binder = Class.forName("android.os.ServiceManager")
+            .getMethod("getService", String::class.java).invoke(null, "input") as android.os.IBinder
+        val im = Class.forName("android.hardware.input.IInputManager\$Stub")
+            .getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder)
+        val inject = Class.forName("android.hardware.input.IInputManager")
+            .getMethod("injectInputEvent", android.view.InputEvent::class.java, Int::class.javaPrimitiveType)
+        val setDisplay = android.view.InputEvent::class.java
+            .getMethod("setDisplayId", Int::class.javaPrimitiveType)
+
+        var downTime = 0L
+        System.`in`.bufferedReader().forEachLine { line ->
+            try {
+                val t = line.trim().split(' ')
+                val now = android.os.SystemClock.uptimeMillis()
+                if (t[0] == "M") {
+                    val action = t[1].toInt()
+                    val n = t[2].toInt()
+                    val props = Array(n) { i ->
+                        android.view.MotionEvent.PointerProperties().also {
+                            it.id = t[3 + i * 3].toInt()
+                            it.toolType = android.view.MotionEvent.TOOL_TYPE_FINGER
+                        }
+                    }
+                    val coords = Array(n) { i ->
+                        android.view.MotionEvent.PointerCoords().also {
+                            it.x = t[4 + i * 3].toFloat()
+                            it.y = t[5 + i * 3].toFloat()
+                            it.pressure = 1f
+                            it.size = 1f
+                        }
+                    }
+                    if (action and 0xff == android.view.MotionEvent.ACTION_DOWN) downTime = now
+                    val ev = android.view.MotionEvent.obtain(
+                        downTime, now, action, n, props, coords, 0, 0, 1f, 1f, 0, 0,
+                        android.view.InputDevice.SOURCE_TOUCHSCREEN, 0
+                    )
+                    setDisplay.invoke(ev, t[3 + n * 3].toInt())
+                    inject.invoke(im, ev, 0)
+                    ev.recycle()
+                } else if (t[0] == "T") {
+                    val text = String(android.util.Base64.decode(t[2], android.util.Base64.NO_WRAP))
+                    val kcm = android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD)
+                    val evs = kcm.getEvents(text.toCharArray())
+                    if (evs != null) {
+                        for (e in evs) {
+                            setDisplay.invoke(e, t[1].toInt())
+                            inject.invoke(im, e, 0)
+                        }
+                    } else {
+                        // Türkçe harfler gibi klavye haritasında olmayan karakterler: toplu karakter olayı
+                        val e = android.view.KeyEvent(now, text, 0, 0)
+                        setDisplay.invoke(e, t[1].toInt())
+                        inject.invoke(im, e, 0)
+                    }
+                } else if (t[0] == "K") {
+                    val ev = android.view.KeyEvent(
+                        now, now,
+                        if (t[1] == "0") android.view.KeyEvent.ACTION_DOWN else android.view.KeyEvent.ACTION_UP,
+                        t[2].toInt(), 0, 0, -1, 0, 0, android.view.InputDevice.SOURCE_KEYBOARD
+                    )
+                    setDisplay.invoke(ev, t[3].toInt())
+                    inject.invoke(im, ev, 0)
+                }
+            } catch (e: Throwable) {
+                // bozuk satır ya da enjeksiyon hatası: sonraki olaya geç
+            }
+        }
+    }
+}
