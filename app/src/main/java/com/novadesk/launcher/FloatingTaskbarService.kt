@@ -169,16 +169,18 @@ class FloatingTaskbarService : Service() {
         }
         clockView = clock
 
-        val btnToggle = mkBtn("▾") {
+                lateinit var btnToggle: TextView
+        btnToggle = mkBtn("▾") {
             collapsed = !collapsed
             val vis = if (collapsed) View.GONE else View.VISIBLE
             btnBack.visibility = vis
             btnRecents.visibility = vis
             btnShade.visibility = vis
             clock.visibility = vis
-            (it as? TextView)?.text = if (collapsed) "⊞" else "▾"
+            btnToggle.text = if (collapsed) "⊞" else "▾"
             btnStart.visibility = vis
         }
+        
 
         root.addView(btnStart)
         root.addView(btnBack)
