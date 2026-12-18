@@ -1,0 +1,82 @@
+name: APK derle
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Kodu al
+        uses: actions/checkout@v4
+
+      - name: JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Android SDK lisansları
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: gradlew çalıştırılabilir yap
+        run: chmod +x gradlew
+
+      - name: Debug ve Release APK derle
+        run: ./gradlew assembleDebug assembleRelease --stacktrace
+
+      - name: Debug APK'yı yükle
+        uses: actions/upload-artifact@v4
+        with:
+          name: NovaDesk-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Release APK'yı yükle
+        uses: actions/upload-artifact@v4
+        with:
+          name: NovaDesk-release-apk
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: Sürümü oku
+        id: ver
+        run: |
+          echo "name=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)" >> "$GITHUB_OUTPUT"
+          echo "code=$(grep -oP 'versionCode = \K[0-9]+' app/build.gradle.kts)" >> "$GITHUB_OUTPUT"
+
+      - name: Sürüm artırıldı mı?
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "v${{ steps.ver.outputs.name }}" > /dev/null 2>&1; then
+            echo "::warning::v${{ steps.ver.outputs.name }} zaten yayınlanmış. Telefondaki uygulama güncelleme görmesi için ./bump-version.sh çalıştırıp tekrar gönder."
+          fi
+
+      - name: APK'yı adlandır
+        run: cp app/build/outputs/apk/release/app-release.apk "NovaDesk-v${{ steps.ver.outputs.name }}.apk"
+
+      - name: Sürümü yayınla (uygulama içi güncelleme bunu görür)
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.name }}
+          name: NovaDesk ${{ steps.ver.outputs.name }}
+          body: "${{ github.event.head_commit.message }}"
+          files: NovaDesk-v${{ steps.ver.outputs.name }}.apk
+          make_latest: true
