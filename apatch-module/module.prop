@@ -1,0 +1,6 @@
+id=novadesk_win_sysui
+name=NovaDesk Windows 11 SystemUI (Android 16)
+version=v2.2.0
+versionCode=27
+author=NovaDesk
+description=APatch/KernelSU/Magisk uyumlu modul: WRITE_SECURE_SETTINGS, SYSTEM_ALERT_WINDOW izinlerini ve pil istisnasini otomatik verir; istege bagli gezinme cubugu gizleme destegi.
