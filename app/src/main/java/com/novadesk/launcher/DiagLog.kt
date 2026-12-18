@@ -23,6 +23,11 @@ object DiagLog {
     }
 
     @Synchronized
+    fun add(msg: String) {
+        log("Bridge", msg)
+    }
+
+    @Synchronized
     fun dump(): String = if (lines.isEmpty()) "Kayıt yok." else lines.joinToString("\n")
 
     @Synchronized
