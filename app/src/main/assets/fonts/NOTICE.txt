@@ -1,0 +1,4 @@
+Selawik (c) Microsoft Corporation, SIL Open Font License 1.1.
+https://github.com/microsoft/Selawik  — Segoe UI ile metrik uyumlu açık kaynak yazı tipi.
+Fluent System Icons (c) Microsoft Corporation, MIT Lisansı.
+https://github.com/microsoft/fluentui-system-icons
